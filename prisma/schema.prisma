@@ -1,0 +1,469 @@
+// Turfifa database schema — see Turfifa-PRD.md §10.
+//
+// Prisma 7 conventions:
+//  - `datasource` carries no `url`; connection URLs live in prisma.config.ts
+//    (CLI/migrations -> DIRECT_URL) and src/lib/prisma.ts (runtime -> DATABASE_URL).
+//  - Generator is `prisma-client` (not `prisma-client-js`) and needs an explicit
+//    output path. Output lives under src/ so it stays within tsconfig rootDir.
+//  - Import the client from "../generated/prisma/client.js", NOT "@prisma/client".
+//
+// Soft delete (isDeleted + deletedAt) and createdAt/updatedAt are on every primary
+// entity per SCIC-13 §3. Join/audit rows (memberships, endorsements, tokens) are
+// hard-deleted by design — the parent's soft delete is what matters there.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ── Enums ───────────────────────────────────────────────────────────────
+
+enum UserRole {
+  PLAYER
+  TURF_MANAGER
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  LIMITED
+  FROZEN
+  BANNED
+}
+
+enum MatchStatusState {
+  IDLE
+  ORGANIZING
+  INTERESTED
+}
+
+enum AttributeCode {
+  ATT
+  PAS
+  STA
+  SPE
+  TEC
+  DEF
+}
+
+enum SurfaceType {
+  INDOOR
+  ARTIFICIAL_TURF
+  NATURAL_GRASS
+}
+
+enum PlayerFormat {
+  FORMAT_5V5
+  FORMAT_6V6
+  FORMAT_7V7
+  FORMAT_8V8
+}
+
+enum SlotTimeType {
+  MORNING
+  AFTERNOON
+  EVENING
+  NIGHT
+}
+
+enum SlotLifecycle {
+  AVAILABLE
+  HELD
+  BOOKED
+}
+
+enum BookingStatus {
+  HELD
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+}
+
+enum PaymentStatus {
+  UNPAID
+  PENDING
+  PAID
+  REFUND_PENDING
+  REFUNDED
+}
+
+enum RefundStatus {
+  NONE
+  REQUESTED
+  SUCCEEDED
+  FAILED
+}
+
+enum ReviewTargetType {
+  VENUE
+  PLAYER
+}
+
+enum TeamMemberRole {
+  CAPTAIN
+  MEMBER
+}
+
+enum RequestDirection {
+  REQUESTED
+  OFFERED
+}
+
+enum RequestStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+
+enum AdminAlertType {
+  LATE_PULL_OUT
+  ATTRIBUTE_DISPUTE
+  USER_REPORT
+  REFUND_FAILURE
+}
+
+enum AdminAlertStatus {
+  OPEN
+  REVIEWING
+  RESOLVED
+}
+
+enum NotificationType {
+  BOOKING_CONFIRMED
+  BOOKING_CANCELLED
+  REFUND_UPDATE
+  MATCH_INVITE
+  ENDORSEMENT_REQUEST
+}
+
+// ── Core identity ───────────────────────────────────────────────────────
+
+model User {
+  id                String        @id @default(uuid())
+  email             String        @unique
+  passwordHash      String
+  fullName          String
+  role              UserRole
+  accountStatus     AccountStatus @default(ACTIVE)
+  emailVerified     Boolean       @default(false)
+  phoneOptional     String?
+  avatarUrl         String?
+  gateways          String[]      @default([])
+  customGatewayText String?
+  isDeleted         Boolean       @default(false)
+  deletedAt         DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  playerProfile           PlayerProfile?
+  managedVenues           FieldVenue[]             @relation("VenueManager")
+  hostedTeams             Team[]                   @relation("TeamCaptain")
+  teamMemberships         TeamMembership[]
+  teamJoinRequests        TeamJoinRequest[]
+  scoutedContracts        BookingContract[]        @relation("ContractScouter")
+  playedContracts         BookingContract[]        @relation("ContractPlayer")
+  attributeEndorsements   AttributeEndorsement[]
+  authoredReviews         Review[]                 @relation("ReviewAuthor")
+  targetedReviews         Review[]                 @relation("ReviewTargetPlayer")
+  notifications           Notification[]
+  adminAlertsRaised       AdminAlert[]             @relation("AlertSubject")
+  adminAlertsResolved     AdminAlert[]             @relation("AlertResolver")
+  emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
+
+  @@index([role])
+  @@map("users")
+}
+
+model PlayerProfile {
+  id                      String           @id @default(uuid())
+  userId                  String           @unique
+  user                    User             @relation(fields: [userId], references: [id])
+  positions               String[]
+  currentStatus           MatchStatusState @default(IDLE)
+  cooldownExpiryTimestamp DateTime?
+  accumulatedStars        Int              @default(0)
+  overallRating           Int              @default(0)
+  isDeleted               Boolean          @default(false)
+  deletedAt               DateTime?
+  createdAt               DateTime         @default(now())
+  updatedAt               DateTime         @updatedAt
+
+  attributes PlayerAttribute[]
+
+  @@map("player_profiles")
+}
+
+model PlayerAttribute {
+  id              String        @id @default(uuid())
+  playerProfileId String
+  playerProfile   PlayerProfile @relation(fields: [playerProfileId], references: [id])
+  code            AttributeCode
+  value           Int
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  endorsements AttributeEndorsement[]
+
+  @@unique([playerProfileId, code])
+  @@map("player_attributes")
+}
+
+model AttributeEndorsement {
+  id                String          @id @default(uuid())
+  playerAttributeId String
+  playerAttribute   PlayerAttribute @relation(fields: [playerAttributeId], references: [id])
+  endorserId        String
+  endorser          User            @relation(fields: [endorserId], references: [id])
+  createdAt         DateTime        @default(now())
+
+  @@unique([playerAttributeId, endorserId])
+  @@map("attribute_endorsements")
+}
+
+// ── Venues & slots ──────────────────────────────────────────────────────
+
+model FieldVenue {
+  id                  String         @id @default(uuid())
+  managerId           String
+  manager             User           @relation("VenueManager", fields: [managerId], references: [id])
+  title               String
+  shortDescription    String
+  fullDescription     String
+  location            String
+  surfaceType         SurfaceType
+  supportedFormats    PlayerFormat[]
+  amenities           String[]       @default([])
+  imageUrls           String[]       @default([])
+  rating              Float          @default(0)
+  openingTime         String
+  closingTime         String
+  slotDurationMinutes Int
+  isDeleted           Boolean        @default(false)
+  deletedAt           DateTime?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  slots   SlotConfiguration[]
+  teams   Team[]
+  reviews Review[]            @relation("ReviewTargetVenue")
+
+  @@index([managerId])
+  @@map("field_venues")
+}
+
+model SlotConfiguration {
+  id                    String        @id @default(uuid())
+  fieldId               String
+  field                 FieldVenue    @relation(fields: [fieldId], references: [id])
+  startTimeWindow       String
+  endTimeWindow         String
+  timeType              SlotTimeType
+  baseStandardPrice     Int
+  promotionalOfferPrice Int?
+  lifecycle             SlotLifecycle @default(AVAILABLE)
+  holdExpiresAt         DateTime?
+  isDeleted             Boolean       @default(false)
+  deletedAt             DateTime?
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  bookingContracts BookingContract[]
+  teams            Team[]
+
+  @@index([fieldId])
+  @@map("slot_configurations")
+}
+
+// ── Booking & payments ──────────────────────────────────────────────────
+
+model BookingContract {
+  id               String            @id @default(uuid())
+  slotId           String
+  slot             SlotConfiguration @relation(fields: [slotId], references: [id])
+  scouterId        String
+  scouter          User              @relation("ContractScouter", fields: [scouterId], references: [id])
+  playerId         String
+  player           User              @relation("ContractPlayer", fields: [playerId], references: [id])
+  status           BookingStatus     @default(HELD)
+  agreedAt         DateTime          @default(now())
+  kickoffTimestamp DateTime
+  cancelledById    String?
+  flaggedToAdmin   Boolean           @default(false)
+
+  amount        Int
+  currency      String        @default("BDT")
+  paymentStatus PaymentStatus @default(UNPAID)
+  sslTranId     String?
+  sslBankTranId String?
+  refundStatus  RefundStatus  @default(NONE)
+  refundedAt    DateTime?
+
+  isDeleted Boolean   @default(false)
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  reviews       Review[]
+  alerts        AdminAlert[]
+  notifications Notification[]
+
+  @@index([slotId])
+  @@index([status])
+  // A partial unique index over (slot_id) WHERE status IN ('HELD','CONFIRMED')
+  // is added by a follow-up raw SQL migration — Prisma's DSL cannot express
+  // partial indexes. See Turfifa-PRD.md §6 (Anti-Double-Sell).
+  @@map("booking_contracts")
+}
+
+// ── Reviews ─────────────────────────────────────────────────────────────
+
+model Review {
+  id                String           @id @default(uuid())
+  authorId          String
+  author            User             @relation("ReviewAuthor", fields: [authorId], references: [id])
+  targetType        ReviewTargetType
+  targetVenueId     String?
+  targetVenue       FieldVenue?      @relation("ReviewTargetVenue", fields: [targetVenueId], references: [id])
+  targetPlayerId    String?
+  targetPlayer      User?            @relation("ReviewTargetPlayer", fields: [targetPlayerId], references: [id])
+  bookingContractId String?
+  bookingContract   BookingContract? @relation(fields: [bookingContractId], references: [id])
+  rating            Int
+  comment           String
+  isDeleted         Boolean          @default(false)
+  deletedAt         DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  // Exactly one of targetVenueId / targetPlayerId is set, matching targetType.
+  // Enforced in services/review/ before insert — Postgres CHECK constraints
+  // aren't expressible in the Prisma DSL.
+
+  @@index([targetVenueId])
+  @@index([targetPlayerId])
+  @@map("reviews")
+}
+
+// ── Teams & matchmaking ─────────────────────────────────────────────────
+
+model Team {
+  id          String            @id @default(uuid())
+  captainId   String
+  captain     User              @relation("TeamCaptain", fields: [captainId], references: [id])
+  fieldId     String
+  field       FieldVenue        @relation(fields: [fieldId], references: [id])
+  slotId      String
+  slot        SlotConfiguration @relation(fields: [slotId], references: [id])
+  format      PlayerFormat
+  rosterLimit Int
+  isDeleted   Boolean           @default(false)
+  deletedAt   DateTime?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  memberships  TeamMembership[]
+  joinRequests TeamJoinRequest[]
+
+  @@index([captainId])
+  @@map("teams")
+}
+
+model TeamMembership {
+  id       String         @id @default(uuid())
+  teamId   String
+  team     Team           @relation(fields: [teamId], references: [id])
+  playerId String
+  player   User           @relation(fields: [playerId], references: [id])
+  role     TeamMemberRole @default(MEMBER)
+  joinedAt DateTime       @default(now())
+
+  @@unique([teamId, playerId])
+  @@map("team_memberships")
+}
+
+model TeamJoinRequest {
+  id        String           @id @default(uuid())
+  teamId    String
+  team      Team             @relation(fields: [teamId], references: [id])
+  playerId  String
+  player    User             @relation(fields: [playerId], references: [id])
+  direction RequestDirection
+  status    RequestStatus    @default(PENDING)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  @@index([teamId, status])
+  @@map("team_join_requests")
+}
+
+// ── Admin & notifications ───────────────────────────────────────────────
+
+model AdminAlert {
+  id                String           @id @default(uuid())
+  type              AdminAlertType
+  status            AdminAlertStatus @default(OPEN)
+  subjectUserId     String
+  subjectUser       User             @relation("AlertSubject", fields: [subjectUserId], references: [id])
+  relatedContractId String?
+  relatedContract   BookingContract? @relation(fields: [relatedContractId], references: [id])
+  details           String
+  resolvedAt        DateTime?
+  resolvedByAdminId String?
+  resolvedByAdmin   User?            @relation("AlertResolver", fields: [resolvedByAdminId], references: [id])
+  isDeleted         Boolean          @default(false)
+  deletedAt         DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@index([status])
+  @@map("admin_alerts")
+}
+
+model Notification {
+  id                String           @id @default(uuid())
+  userId            String
+  user              User             @relation(fields: [userId], references: [id])
+  type              NotificationType
+  message           String
+  relatedContractId String?
+  relatedContract   BookingContract? @relation(fields: [relatedContractId], references: [id])
+  read              Boolean          @default(false)
+  isDeleted         Boolean          @default(false)
+  deletedAt         DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@index([userId, read])
+  @@map("notifications")
+}
+
+// ── Auth support tables (custom JWT flow — no third-party auth library) ──
+
+model EmailVerificationToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  token     String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@map("email_verification_tokens")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id])
+  token     String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@map("password_reset_tokens")
+}
